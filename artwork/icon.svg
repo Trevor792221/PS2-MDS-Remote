@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round">
+  <!-- a cartridge with real proportions (72 x 68), the disc inside, and the shutter closed over its right side -->
+  <rect x="3" y="5" width="66" height="62" rx="5"/>
+  <path d="M55.590 25.500A24 24 0 1 0 55.590 46.500"/>
+  <circle cx="34" cy="36" r="5"/>
+  <path d="M69 25.500H46a2 2 0 0 0-2 2v17a2 2 0 0 0 2 2H69"/>
+  <path d="M59.500 15l3.200-4.800 3.200 4.800z" fill="#fff" stroke="none"/>
+</svg>

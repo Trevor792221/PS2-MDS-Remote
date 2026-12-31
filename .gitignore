@@ -1,0 +1,9 @@
+*.o
+*.elf
+*.irx
+*.zip
+!download/*.zip
+*_irx.c
+art_bin.c
+obj/
+__pycache__/

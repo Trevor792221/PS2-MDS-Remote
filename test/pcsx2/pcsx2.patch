@@ -1,0 +1,167 @@
+diff --git a/pcsx2-gsrunner/Main.cpp b/pcsx2-gsrunner/Main.cpp
+index 8407de6..0eb2388 100644
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -766,6 +766,15 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
+ 		return false;
+ 	}
+ 
++	if (StringUtil::EndsWithNoCase(params.filename, ".elf"))
++	{
++		params.elf_override = std::move(params.filename);
++		params.filename.clear();
++		params.source_type = CDVD_SourceType::NoDisc;
++		params.fast_boot = true;
++		return true;
++	}
++
+ 	if (!VMManager::IsGSDumpFileName(params.filename))
+ 	{
+ 		Console.Error("Provided filename is not a GS dump.");
+@@ -825,6 +834,25 @@ void GSRunner::SettingsOverride()
+ 	s_settings_interface.SetBoolValue("Logging", "EnableTimestamps", true);
+ 	s_settings_interface.SetBoolValue("Logging", "EnableVerbose", true);
+ 
++	if (const char* bios = std::getenv("PCSX2_BIOS"))
++	{
++		s_settings_interface.SetStringValue("Folders", "Bios", std::string(Path::GetDirectory(bios)).c_str());
++		s_settings_interface.SetStringValue("Filenames", "BIOS", std::string(Path::GetFileName(bios)).c_str());
++		if (std::getenv("PCSX2_DECK")) s_settings_interface.SetStringValue("USB1", "Type", "mdsdeck");
++		if (const char* img = std::getenv("PCSX2_MSD"))
++		{
++			s_settings_interface.SetStringValue("USB2", "Type", "Msd");
++			s_settings_interface.SetIntValue("USB2", "Msd_subtype", 0);
++			s_settings_interface.SetStringValue("USB2", "Msd_ImagePathMsd", img);
++		}
++		for (u32 i = 0; i < 2; i++) s_settings_interface.SetBoolValue("MemoryCards", fmt::format("Slot{}_Enable", i + 1).c_str(), false);
++		s_settings_interface.SetIntValue("EmuCore/GS", "ScreenshotSize", 0);
++		s_settings_interface.SetIntValue("EmuCore/GS", "OsdMessagesPos", 0);
++		s_settings_interface.SetIntValue("EmuCore/GS", "OsdPerformancePos", 0);
++		EmuFolders::LoadConfig(s_settings_interface);
++		return;
++	}
++
+ 	// and show some stats :)
+ 	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowFPS", true);
+ 	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowResolution", true);
+@@ -851,7 +879,7 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
+ 	{
+ 		// apply new settings (e.g. pick up renderer change)
+ 		VMManager::ApplySettings();
+-		GSDumpReplayer::SetIsDumpRunner(true, s_perf_enable);
++		if (params->elf_override.empty()) GSDumpReplayer::SetIsDumpRunner(true, s_perf_enable);
+ 
+ 		if (VMManager::Initialize(*params) == VMBootResult::StartupSuccess)
+ 		{
+@@ -907,8 +935,33 @@ int main(int argc, char* argv[])
+ 	return thread_ret.load();
+ }
+ 
++// PCSX2_SCRIPT="120 shot a;130 down 6;136 up 6;900 quit": frame, action, argument
++namespace USB { void TestPlug(u32 port, bool in); }
++static void RunScript()
++{
++	static std::string script = std::getenv("PCSX2_SCRIPT") ? std::getenv("PCSX2_SCRIPT") : "";
++	static u32 frame = 0;
++	static size_t pos = 0;
++	frame++;
++	while (pos < script.size())
++	{
++		size_t end = script.find(';', pos);
++		if (end == std::string::npos) end = script.size();
++		unsigned at = 0; char act[16] = {}, arg[256] = {};
++		if (std::sscanf(script.substr(pos, end - pos).c_str(), "%u %15s %255s", &at, act, arg) < 2) { pos = end + 1; continue; }
++		if (frame < at) return;
++		pos = end + 1;
++		const std::string a(act);
++		if (a == "shot") MTGS::RunOnGSThread([path = std::string(arg)]() { GSQueueSnapshot(path); });
++		else if (a == "down" || a == "up") Pad::SetControllerState(0, std::atoi(arg), a == "down" ? 1.0f : 0.0f);
++		else if (a == "unplug" || a == "plug") { Console.WriteLnFmt("CABLE {}", a); USB::TestPlug(0, a == "plug"); }
++		else if (a == "quit") VMManager::SetState(VMState::Stopping);
++	}
++}
++
+ void Host::PumpMessagesOnCPUThread()
+ {
++	if (std::getenv("PCSX2_SCRIPT")) { RunScript(); return; }
+ 	// update GS thread copy of frame number
+ 	MTGS::RunOnGSThread([frame_number = GSDumpReplayer::GetFrameNumber()]() { s_dump_frame_number = frame_number; });
+ 	MTGS::RunOnGSThread([loop_number = GSDumpReplayer::GetLoopCount()]() { s_loop_number = loop_number; });
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index f031e45..f48af79 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -407,6 +407,7 @@ set(pcsx2USBSources
+ 	USB/usb-pad/usb-trance-vibrator.cpp
+ 	USB/usb-pad/usb-turntable.cpp
+ 	USB/usb-printer/usb-printer.cpp
++	USB/usb-mdsdeck/usb-mdsdeck.cpp
+ )
+ 
+ # USB headers
+@@ -443,6 +444,7 @@ set(pcsx2USBHeaders
+ 	USB/usb-pad/usb-train.h
+ 	USB/usb-pad/usb-trance-vibrator.h
+ 	USB/usb-printer/usb-printer.h
++	USB/usb-mdsdeck/usb-mdsdeck.h
+ )
+ 
+ # Host PAD
+diff --git a/pcsx2/USB/USB.cpp b/pcsx2/USB/USB.cpp
+index 92c89f1..0754754 100644
+--- a/pcsx2/USB/USB.cpp
++++ b/pcsx2/USB/USB.cpp
+@@ -28,6 +28,7 @@ namespace USB
+ 
+ 	static bool CreateDevice(u32 port);
+ 	static void DestroyDevice(u32 port);
++	void TestPlug(u32 port, bool in);
+ 	static void UpdateDevice(u32 port);
+ 
+ 	static bool DoOHCIState(StateWrapper& sw);
+@@ -102,6 +103,13 @@ void USB::DestroyDevice(u32 port)
+ 	s_usb_device_proxy[port] = nullptr;
+ }
+ 
++void USB::TestPlug(u32 port, bool in)
++{
++	if (s_usb_device[port]) usb_detach(&GetOHCIPort(port).port);
++	DestroyDevice(port);
++	if (in) CreateDevice(port);
++}
++
+ void USB::UpdateDevice(u32 port)
+ {
+ 	if (!s_usb_device[port])
+diff --git a/pcsx2/USB/deviceproxy.cpp b/pcsx2/USB/deviceproxy.cpp
+index 459b929..78b9342 100644
+--- a/pcsx2/USB/deviceproxy.cpp
++++ b/pcsx2/USB/deviceproxy.cpp
+@@ -15,6 +15,7 @@
+ #include "usb-pad/usb-trance-vibrator.h"
+ #include "usb-pad/usb-turntable.h"
+ #include "usb-printer/usb-printer.h"
++#include "usb-mdsdeck/usb-mdsdeck.h"
+ #include "usb-lightgun/guncon2.h"
+ 
+ RegisterDevice* RegisterDevice::registerDevice = nullptr;
+@@ -85,6 +86,7 @@ void RegisterDevice::Register()
+ 	inst.Add(DEVTYPE_GAMETRAK, new usb_pad::GametrakDevice());
+ 	inst.Add(DEVTYPE_REALPLAY, new usb_pad::RealPlayDevice());
+ 	inst.Add(DEVTYPE_TRAIN, new usb_pad::TrainDevice());
++	inst.Add(DEVTYPE_MDSDECK, new usb_mdsdeck::MdsDeckDevice());
+ }
+ 
+ void RegisterDevice::Unregister()
+diff --git a/pcsx2/USB/deviceproxy.h b/pcsx2/USB/deviceproxy.h
+index 064bee7..3abd479 100644
+--- a/pcsx2/USB/deviceproxy.h
++++ b/pcsx2/USB/deviceproxy.h
+@@ -42,6 +42,7 @@ enum DeviceType : s32
+ 	DEVTYPE_GAMETRAK,
+ 	DEVTYPE_REALPLAY,
+ 	DEVTYPE_TRAIN,
++	DEVTYPE_MDSDECK,
+ };
+ 
+ class DeviceProxy
